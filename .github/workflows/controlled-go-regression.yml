@@ -1,0 +1,433 @@
+name: Controlled Go regression (corpus harness)
+
+# Retrospective corpus harness for merged/closed Go PRs with a documented
+# pre-fix failure but no retrievable failed CI log. Unlike try-public-pr.yml,
+# this workflow does NOT trust a PR description or patch as the answer:
+#
+#   1. Check out the buggy BASE revision.
+#   2. Inject ONLY the PR's test files (source changes are withheld).
+#   3. Run the regression test on the base with full runner network to obtain a
+#      genuine, locally-produced failure log.
+#   4. Run Caeser in artifact-first mode against that log + the buggy source.
+#   5. As a control, run the same test on the fixed HEAD (expected to pass).
+#
+# The diagnosis step receives only the failure log and buggy source - never the
+# PR description or the source fix - so it exercises independent diagnosis.
+# A leaking comment in an injected test is redacted (comment lines are stripped)
+# to avoid handing the model the mechanism statement.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repository:
+        description: Public GitHub repository, owner/name
+        required: true
+        type: string
+      pull_request:
+        description: Pull request number
+        required: true
+        type: string
+      test_command:
+        description: Regression test command (for example, go test -race -run TestFoo ./pkg)
+        required: true
+        type: string
+      go_version:
+        description: Go toolchain version for the target repository (for example, 1.23)
+        required: false
+        default: ''
+        type: string
+      runtime_observation:
+        description: Explicitly enable the bounded isolated runtime value probe (experimental)
+        required: false
+        default: false
+        type: boolean
+      extra_test_paths:
+        description: Comma-separated additional test-support paths to inject from the PR head (for example, fixture files)
+        required: false
+        default: ''
+        type: string
+      no_test_injection:
+        description: Run the existing regression test from the buggy base without injecting PR test files
+        required: false
+        default: false
+        type: boolean
+      fixture_override_path:
+        description: Evaluator-provided regression test path to replace on both revisions (fixture repair)
+        required: false
+        default: ''
+        type: string
+      fixture_override_base64:
+        description: Base64 content of the evaluator-provided regression test fixture
+        required: false
+        default: ''
+        type: string
+      fixture_override_sha256:
+        description: Expected SHA-256 of the decoded fixture override
+        required: false
+        default: ''
+        type: string
+      caeser_version:
+        description: Prebuilt release to install for this controlled run; empty builds from source
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out Caeser
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: caeser
+
+      - name: Resolve PR revisions and test files
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPOSITORY: ${{ inputs.target_repository }}
+          PULL_NUMBER: ${{ inputs.pull_request }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TARGET_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo 'target_repository must be owner/name' >&2
+            exit 2
+          fi
+          if [[ ! "$PULL_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'pull_request must be a positive integer' >&2
+            exit 2
+          fi
+          meta="$RUNNER_TEMP/target-pr.json"
+          status="$(curl --silent --show-error --location --retry 2 --retry-all-errors \
+            "https://api.github.com/repos/$TARGET_REPOSITORY/pulls/$PULL_NUMBER" \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'User-Agent: Caeser-Corpus-Harness' \
+            -o "$meta" -w '%{http_code}')"
+          if [[ "$status" != 200 ]]; then
+            echo "could not resolve PR $TARGET_REPOSITORY#$PULL_NUMBER (HTTP $status)" >&2
+            exit 2
+          fi
+          base_sha="$(jq -r '.base.sha' "$meta")"
+          head_sha="$(jq -r '.head.sha' "$meta")"
+          clone_url="$(jq -r '.base.repo.clone_url' "$meta")"
+          [ -n "$base_sha" ] && [ "$base_sha" != null ] || { echo 'no base sha' >&2; exit 2; }
+          [ -n "$head_sha" ] && [ "$head_sha" != null ] || { echo 'no head sha' >&2; exit 2; }
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "clone_url=$clone_url" >> "$GITHUB_OUTPUT"
+          echo "head_clone_url=$(jq -r '.head.repo.clone_url // .base.repo.clone_url' "$meta")" >> "$GITHUB_OUTPUT"
+          echo "pr_url=$(jq -r '.html_url' "$meta")" >> "$GITHUB_OUTPUT"
+          echo "artifact_slug=${TARGET_REPOSITORY//\//-}" >> "$GITHUB_OUTPUT"
+
+          # List test files changed by the PR. Only these are injected into the
+          # buggy base; source changes are deliberately withheld from diagnosis.
+          files="$RUNNER_TEMP/pr-files.json"
+          gh api "repos/$TARGET_REPOSITORY/pulls/$PULL_NUMBER/files?per_page=100" \
+            -H 'Accept: application/vnd.github+json' > "$files"
+          jq -r '.[] | select(.status != "removed") | .filename' "$files" \
+            | grep -E '(^|/)(test|tests|testdata)/|_test\.go$' \
+            > "$RUNNER_TEMP/test-files.txt" || true
+          if [ ! -s "$RUNNER_TEMP/test-files.txt" ] && [ "${{ inputs.no_test_injection }}" != "true" ]; then
+            echo 'PR changed no recognizable test files; cannot build controlled case' >&2
+            exit 2
+          fi
+          echo "test file count: $(wc -l < "$RUNNER_TEMP/test-files.txt")"
+
+      - name: Resolve target Go version
+        id: go
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPOSITORY: ${{ inputs.target_repository }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          GO_VERSION: ${{ inputs.go_version }}
+        run: |
+          set -euo pipefail
+          version="$GO_VERSION"
+          if [ -z "$version" ]; then
+            gomod="$(gh api "repos/$TARGET_REPOSITORY/contents/go.mod?ref=$BASE_SHA" \
+              -H 'Accept: application/vnd.github.raw' 2>/dev/null || true)"
+            version="$(printf '%s\n' "$gomod" | sed -nE 's/^go[[:space:]]+([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p' | head -n 1)"
+          fi
+          if [ -z "$version" ]; then
+            echo 'could not resolve a Go version; set the go_version input' >&2
+            exit 2
+          fi
+          echo "Resolved Go version: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go for target
+        id: target-go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+
+      - name: Record target Go binary
+        run: echo "TARGET_GO_BIN=$(dirname "$(which go)")" >> "$GITHUB_ENV"
+
+      - name: Prepare buggy base with injected regression tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPOSITORY: ${{ inputs.target_repository }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          NO_TEST_INJECTION: ${{ inputs.no_test_injection }}
+          EXTRA_TEST_PATHS: ${{ inputs.extra_test_paths }}
+          FIXTURE_OVERRIDE_PATH: ${{ inputs.fixture_override_path }}
+          FIXTURE_OVERRIDE_BASE64: ${{ inputs.fixture_override_base64 }}
+          FIXTURE_OVERRIDE_SHA256: ${{ inputs.fixture_override_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/target-buggy"
+          git -C "$RUNNER_TEMP/target-buggy" init -q
+          git -C "$RUNNER_TEMP/target-buggy" remote add origin "$(gh api repos/$TARGET_REPOSITORY --jq .clone_url)"
+          git -C "$RUNNER_TEMP/target-buggy" fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git -C "$RUNNER_TEMP/target-buggy" checkout -q --detach "$BASE_SHA"
+          while IFS= read -r path; do
+            [ "$NO_TEST_INJECTION" = "true" ] && break
+            [ -n "$path" ] || continue
+            content="$(gh api "repos/$TARGET_REPOSITORY/contents/$path?ref=$HEAD_SHA" -H 'Accept: application/vnd.github.raw' 2>/dev/null || true)"
+            if [ -z "$content" ]; then
+              echo "could not fetch test file $path at head; skipping" >&2
+              continue
+            fi
+            # Strip comment lines so the injected regression test cannot hand
+            # the model the mechanism statement verbatim.
+            mkdir -p "$RUNNER_TEMP/target-buggy/$(dirname "$path")"
+            printf '%s\n' "$content" | grep -vE '^[[:space:]]*//' > "$RUNNER_TEMP/target-buggy/$path"
+            echo "injected test file: $path"
+          done < "$RUNNER_TEMP/test-files.txt"
+
+          # Test-support paths (fixtures, golden files) are evaluator metadata:
+          # they are injected from the PR head without comment redaction and
+          # are never described to the diagnosis step.
+          if [ -n "${EXTRA_TEST_PATHS}" ]; then
+            printf '%s\n' "${EXTRA_TEST_PATHS}" | tr ',' '\n' | while IFS= read -r path; do
+              path="$(printf '%s' "$path" | xargs)"
+              [ -n "$path" ] || continue
+              content="$(gh api "repos/$TARGET_REPOSITORY/contents/$path?ref=$HEAD_SHA" -H 'Accept: application/vnd.github.raw' 2>/dev/null || true)"
+              if [ -z "$content" ]; then
+                echo "could not fetch support file $path at head" >&2
+                continue
+              fi
+              mkdir -p "$RUNNER_TEMP/target-buggy/$(dirname "$path")"
+              printf '%s\n' "$content" > "$RUNNER_TEMP/target-buggy/$path"
+              echo "injected support file: $path"
+            done
+          fi
+
+          # A separately qualified evaluator fixture may replace the injected
+          # test on both revisions. It is reproduction-test material only and
+          # is never described to the diagnosis step.
+          if [ -n "${FIXTURE_OVERRIDE_PATH}" ]; then
+            override_path="${FIXTURE_OVERRIDE_PATH}"
+            [[ "$override_path" =~ ^([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*_test\.go$ ]] || exit 2
+            override_file="$RUNNER_TEMP/fixture-override"
+            printf '%s' "${FIXTURE_OVERRIDE_BASE64}" | base64 -d > "$override_file"
+            actual_sha="$(sha256sum "$override_file" | cut -d' ' -f1)"
+            if [ -n "${FIXTURE_OVERRIDE_SHA256}" ] && [ "$actual_sha" != "${FIXTURE_OVERRIDE_SHA256}" ]; then
+              echo "fixture override digest mismatch: $actual_sha" >&2
+              exit 2
+            fi
+            mkdir -p "$RUNNER_TEMP/target-buggy/$(dirname "$override_path")"
+            cp "$override_file" "$RUNNER_TEMP/target-buggy/$override_path"
+            echo "applied fixture override: $override_path ($actual_sha)"
+          fi
+
+      - name: Produce genuine failure log on buggy base
+        id: repro
+        env:
+          CAESER_COMMAND: ${{ inputs.test_command }}
+        run: |
+          # GitHub runs steps under bash -e; disable errexit because the base
+          # test is EXPECTED to fail and we need to capture its exit code.
+          set +e
+          (cd "$RUNNER_TEMP/target-buggy" && PATH="${TARGET_GO_BIN}:$PATH" timeout 600s bash -c "$CAESER_COMMAND") \
+            > "$RUNNER_TEMP/base-failure.log" 2>&1
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          bytes="$(wc -c < "$RUNNER_TEMP/base-failure.log")"
+          echo "log_bytes=$bytes" >> "$GITHUB_OUTPUT"
+          if grep -qE -- '--- FAIL|FAIL|panic:|WARNING: DATA RACE|Error:' "$RUNNER_TEMP/base-failure.log"; then
+            echo 'base run produced a genuine failure signature'
+          elif [ "$code" -eq 124 ] || [ "$code" -eq 143 ]; then
+            # A hung test IS the bug (e.g. infinite recursion). timeout killed
+            # it, so there is no Go failure line — record the observation as an
+            # explicit, bounded timeout marker so the diagnosis sees a real
+            # failure signal instead of rejecting the case.
+            {
+              echo ""
+              echo "=== HARNESS OBSERVATION ==="
+              echo "base revision test did not complete within 600s (exit code $code)"
+              echo "timeout: the regression test hangs on the buggy base revision"
+              echo "FAIL (timeout): $CAESER_COMMAND"
+            } >> "$RUNNER_TEMP/base-failure.log"
+            echo "base run hung (exit $code); recorded timeout failure signature"
+          else
+            echo 'base run produced no recognizable failure signature' >&2
+            head -40 "$RUNNER_TEMP/base-failure.log" >&2
+            exit 2
+          fi
+
+      # The target repository may require an older Go release (for example
+      # go1.17). Caeser itself needs a modern toolchain. Build it with a
+      # separate Go 1.26 install while base/control tests keep using the
+      # target Go binary recorded above.
+      - name: Set up Go for Caeser build
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache: false
+
+      - name: Cache Caeser binary
+        id: caeser-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/caeser
+          key: caeser-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+
+      - name: Build Caeser from source
+        if: inputs.caeser_version == ''
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.caeser-cache.outputs.cache-hit }}" = "true" ] && [ -x "$RUNNER_TEMP/caeser" ]; then
+            echo "Using cached Caeser binary for source commit ${{ github.sha }}"
+          else
+            cd "$GITHUB_WORKSPACE/caeser"
+            go build -o "$RUNNER_TEMP/caeser" ./cmd/caeser
+          fi
+          "$RUNNER_TEMP/caeser" version
+
+      - name: Install published Caeser release
+        if: inputs.caeser_version != ''
+        env:
+          CAESER_VERSION: ${{ inputs.caeser_version }}
+        run: |
+          set -euo pipefail
+          : "${RUNNER_TEMP:?}"
+          base_url="https://github.com/authrain-cloud-abdullahformuli/caeser/releases/download/$CAESER_VERSION"
+          curl -fsSL "$base_url/caeser_linux_amd64" -o "$RUNNER_TEMP/caeser"
+          curl -fsSL "$base_url/SHA256SUMS" -o "$RUNNER_TEMP/caeser.SHA256SUMS"
+          (cd "$RUNNER_TEMP" && awk '$2 == "caeser_linux_amd64" {print; n++} END {if (n != 1) exit 1}' caeser.SHA256SUMS | sed 's/caeser_linux_amd64$/caeser/' > selected.sha256 && sha256sum --strict --check selected.sha256)
+          chmod +x "$RUNNER_TEMP/caeser"
+          "$RUNNER_TEMP/caeser" version
+
+      - name: Diagnose with original failure log (artifact-first, no reproduction, no patch)
+        env:
+          CAESER_COMMAND: ${{ inputs.test_command }}
+          RUNTIME_OBSERVATION: ${{ inputs.runtime_observation }}
+        run: |
+          set -euo pipefail
+          # Artifact-first with --ci-log: Caeser analyzes the produced log as
+          # external evidence and does NOT reproduce or apply any patch. The
+          # repo is the buggy base; the only injected files are redacted tests.
+          # Runtime observation is opt-in and, when enabled, reuses the same
+          # executor on a bounded disposable copy of the buggy base.
+          extra=""
+          if [ "$RUNTIME_OBSERVATION" = "true" ]; then extra="--runtime-observation"; fi
+          PATH="${TARGET_GO_BIN}:$PATH" "$RUNNER_TEMP/caeser" diagnose \
+            --repo "$RUNNER_TEMP/target-buggy" \
+            --ci-log "$RUNNER_TEMP/base-failure.log" \
+            --artifact-first \
+            --command "$CAESER_COMMAND" \
+            --investigation-timeout 600s \
+            --json \
+            --bundle "$RUNNER_TEMP/caeser-bundle" \
+            $extra \
+            > "$RUNNER_TEMP/caeser-report.json"
+
+      - name: Control - run regression test on fixed head
+        id: control
+        env:
+          CAESER_COMMAND: ${{ inputs.test_command }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          HEAD_CLONE_URL: ${{ steps.pr.outputs.head_clone_url }}
+          FIXTURE_OVERRIDE_PATH: ${{ inputs.fixture_override_path }}
+          FIXTURE_OVERRIDE_BASE64: ${{ inputs.fixture_override_base64 }}
+          FIXTURE_OVERRIDE_SHA256: ${{ inputs.fixture_override_sha256 }}
+        run: |
+          # The head test is expected to pass, but do not let a non-zero result
+          # abort the job before we record it in GITHUB_OUTPUT.
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/target-head"
+          git -C "$RUNNER_TEMP/target-head" init -q
+          git -C "$RUNNER_TEMP/target-head" remote add origin "$HEAD_CLONE_URL"
+          git -C "$RUNNER_TEMP/target-head" fetch --no-tags --depth=1 origin "$HEAD_SHA"
+          git -C "$RUNNER_TEMP/target-head" checkout -q --detach "$HEAD_SHA"
+          # Apply the same evaluator fixture as the buggy-base run so the
+          # control differs only in production source.
+          if [ -n "${FIXTURE_OVERRIDE_PATH}" ]; then
+            [[ "$FIXTURE_OVERRIDE_PATH" =~ ^([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*_test\.go$ ]] || exit 2
+            override_file="$RUNNER_TEMP/fixture-override"
+            printf '%s' "${FIXTURE_OVERRIDE_BASE64}" | base64 -d > "$override_file"
+            actual_sha="$(sha256sum "$override_file" | cut -d' ' -f1)"
+            if [ -n "${FIXTURE_OVERRIDE_SHA256}" ] && [ "$actual_sha" != "${FIXTURE_OVERRIDE_SHA256}" ]; then
+              echo "fixture override digest mismatch on head: $actual_sha" >&2
+              exit 2
+            fi
+            mkdir -p "$RUNNER_TEMP/target-head/$(dirname "${FIXTURE_OVERRIDE_PATH}")"
+            cp "$override_file" "$RUNNER_TEMP/target-head/${FIXTURE_OVERRIDE_PATH}"
+            echo "applied fixture override on head: ${FIXTURE_OVERRIDE_PATH} ($actual_sha)"
+          fi
+          set +e
+          (cd "$RUNNER_TEMP/target-head" && PATH="${TARGET_GO_BIN}:$PATH" timeout 600s bash -c "$CAESER_COMMAND") \
+            > "$RUNNER_TEMP/head-control.log" 2>&1
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 0 ]; then
+            echo 'control: fixed head PASSES regression test (expected)'
+          else
+            echo 'control: fixed head FAILED regression test (unexpected - inspect case)'
+          fi
+
+      - name: Write run summary
+        env:
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+          TARGET_REPOSITORY: ${{ inputs.target_repository }}
+          PULL_NUMBER: ${{ inputs.pull_request }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/caeser-report.json"
+          {
+            echo "## Controlled Go regression: [$TARGET_REPOSITORY#$PULL_NUMBER]($PR_URL)"
+            echo
+            echo "**Harness:** buggy base + injected (comment-redacted) regression tests."
+            echo "Caeser received only the produced failure log and the buggy source - not the PR description or source fix."
+            echo
+            echo "**Base run:** failure signature present (see base-failure.log)."
+            echo "**Control (fixed head) exit code:** ${{ steps.control.outputs.exit_code }} (0 = passes, expected)."
+            echo
+            echo "**Classification:** $(jq -r '.classification // "unknown"' "$report")"
+            echo "**Refused:** $(jq -r '.refused // false' "$report")"
+            echo
+            echo "### Root cause"
+            echo "$(jq -r '.root_cause.statement // "not established"' "$report")"
+            echo
+            echo "Status: $(jq -r '.root_cause.status // "unknown"' "$report")"
+            echo "Causality: $(jq -r '.root_cause.causality_status // "unverified"' "$report")"
+            echo
+            echo "**Mechanism observation:** $(jq -r '.mechanism_observation.status // "not_run"' "$report")"
+            echo "**Signature match:** $(jq -r '.mechanism_observation.signature_match // false' "$report")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload controlled-case artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: controlled-go-${{ steps.pr.outputs.artifact_slug }}-${{ inputs.pull_request }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/caeser-report.json
+            ${{ runner.temp }}/caeser-bundle
+            ${{ runner.temp }}/base-failure.log
+            ${{ runner.temp }}/head-control.log
+            ${{ runner.temp }}/test-files.txt
+          if-no-files-found: warn
+          retention-days: 14

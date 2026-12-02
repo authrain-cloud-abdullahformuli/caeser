@@ -1,0 +1,18 @@
+{
+  "name": "caeser",
+  "version": "1.0.0",
+  "description": "Go CI investigation engine that links failed CI logs and artifacts to exact source revisions with evidence-backed leads.",
+  "scripts": {
+    "test": "node test.mjs"
+  },
+  "author": "Abdullah Formuli <authrainmedia@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/authrain-cloud-abdullahformuli/caeser.git"
+  },
+  "homepage": "https://github.com/authrain-cloud-abdullahformuli/caeser#readme",
+  "bugs": {
+    "url": "https://github.com/authrain-cloud-abdullahformuli/caeser/issues"
+  }
+}
